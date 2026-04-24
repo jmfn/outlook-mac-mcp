@@ -1,14 +1,14 @@
 {
-    "name": "claude-outlook-mcp",
+    "name": "outlook-mac-mcp",
     "version": "1.0.0",
     "module": "index.ts",
     "type": "module",
-    "description": "A Claude MCP tool to interact with Microsoft Outlook for macOS",
-    "author": "Syed Azhar",
+    "description": "An MCP server to interact with Microsoft Outlook for macOS",
+    "author": "jmfn",
     "license": "MIT",
     "repository": {
       "type": "git",
-      "url": "git+https://github.com/syedazharmbnr1/claude-outlook-mcp.git"
+      "url": "git+https://github.com/jmfn/outlook-mac-mcp.git"
     },
     "keywords": [
       "mcp",

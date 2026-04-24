@@ -15,57 +15,57 @@ import { runAppleScript } from 'run-applescript';
 // Define Outlook Mail tool
 const OUTLOOK_MAIL_TOOL: Tool = {
   name: "outlook_mail",
-  description: "Interact with Microsoft Outlook for macOS - read, search, send, and manage emails",
+  description: "Send, draft/compose, read, and search emails in Microsoft Outlook for macOS. Use 'draft' to open a compose window (create draft, write email, compose message). Use 'send' to send immediately. Use 'unread' or 'read' to read emails. Use 'search' to find emails. Use 'folders' to list mailbox folders.",
   inputSchema: {
     type: "object",
     properties: {
       operation: {
         type: "string",
-        description: "Operation to perform: 'unread', 'search', 'send', 'folders', or 'read'",
-        enum: ["unread", "search", "send", "folders", "read"]
-      },
-      folder: {
-        type: "string",
-        description: "Email folder to use (optional - if not provided, uses inbox or searches across all folders)"
-      },
-      limit: {
-        type: "number",
-        description: "Number of emails to retrieve (optional, for unread, read, and search operations)"
-      },
-      searchTerm: {
-        type: "string",
-        description: "Text to search for in emails (required for search operation)"
+        description: "Action to perform. 'draft' = compose/create a draft email and open it in Outlook (does NOT send). 'send' = send email immediately. 'unread' = get unread emails. 'read' = get recent emails. 'search' = search emails by keyword. 'folders' = list mailbox folders.",
+        enum: ["draft", "send", "unread", "read", "search", "folders"]
       },
       to: {
         type: "string",
-        description: "Recipient email address (required for send operation)"
+        description: "Recipient email address. Required for 'send' and 'draft'."
       },
       subject: {
         type: "string",
-        description: "Email subject (required for send operation)"
+        description: "Email subject line. Required for 'send' and 'draft'."
       },
       body: {
         type: "string",
-        description: "Email body content (required for send operation)"
+        description: "Email body content — plain text or HTML. Required for 'send' and 'draft'. Set isHtml: true when passing HTML."
       },
       isHtml: {
         type: "boolean",
-        description: "Whether the body content is HTML (optional for send operation, default: false)"
+        description: "Set to true when body contains HTML markup. Applies to 'send' and 'draft'. Default: false."
       },
       cc: {
         type: "string",
-        description: "CC email address (optional for send operation)"
+        description: "CC recipient email address. Optional for 'send' and 'draft'."
       },
       bcc: {
         type: "string",
-        description: "BCC email address (optional for send operation)"
+        description: "BCC recipient email address. Optional for 'send' and 'draft'."
       },
       attachments: {
         type: "array",
-        description: "File paths to attach to the email (optional for send operation)",
+        description: "Absolute file paths to attach. Optional for 'send' and 'draft'.",
         items: {
           type: "string"
         }
+      },
+      folder: {
+        type: "string",
+        description: "Mailbox folder name to scope 'unread', 'read', or 'search'. Defaults to Inbox if omitted."
+      },
+      limit: {
+        type: "number",
+        description: "Maximum number of emails to return. Applies to 'unread', 'read', and 'search'."
+      },
+      searchTerm: {
+        type: "string",
+        description: "Keyword or phrase to search for. Required for 'search'."
       }
     },
     required: ["operation"]
@@ -511,7 +511,17 @@ async function debugSendEmailWithAttachment(
     return `Debugging error: ${error.message}\n\nFile check: ${fileStatus}`;
   }
 }
-// Update the sendEmail function to handle attachments and HTML content
+// Write HTML body to a temp file so AppleScript can read it without string-escaping issues.
+// HTML content often contains single quotes, double quotes, and curly braces that break
+// inline AppleScript string literals. Reading from a file sidesteps all of that.
+async function writeBodyToTempFile(body: string): Promise<string> {
+  const fs = require('fs');
+  const path = require('path');
+  const tmpPath = path.join('/tmp', `outlook_mcp_body_${Date.now()}.html`);
+  fs.writeFileSync(tmpPath, body, 'utf8');
+  return tmpPath;
+}
+
 async function sendEmail(
   to: string, 
   subject: string, 
@@ -521,217 +531,186 @@ async function sendEmail(
   isHtml: boolean = false,
   attachments?: string[]
 ): Promise<string> {
-  console.error(`[sendEmail] Sending email to: ${to}, subject: "${subject}"`);
+  console.error(`[sendEmail] Sending email to: ${to}, subject: "${subject}", isHtml: ${isHtml}`);
   console.error(`[sendEmail] Attachments: ${attachments ? JSON.stringify(attachments) : 'none'}`);
   
   await checkOutlookAccess();
 
-  // Extract name from email if possible (for display name)
-  const extractNameFromEmail = (email: string): string => {
-    const namePart = email.split('@')[0];
-    return namePart
-      .split('.')
-      .map(part => part.charAt(0).toUpperCase() + part.slice(1))
-      .join(' ');
-  };
-
-  // Get name for display
-  const toName = extractNameFromEmail(to);
-  const ccName = cc ? extractNameFromEmail(cc) : "";
-  const bccName = bcc ? extractNameFromEmail(bcc) : "";
-
-  // Escape special characters
   const escapedSubject = subject.replace(/"/g, '\\"');
-  const escapedBody = body.replace(/"/g, '\\"').replace(/\n/g, '\\n');
-  
-  // Process attachments: Convert to absolute paths if they are relative
-  let processedAttachments: string[] = [];
-  if (attachments && attachments.length > 0) {
-    processedAttachments = attachments.map(path => {
-      // Check if path is absolute (starts with /)
-      if (path.startsWith('/')) {
-        return path;
-      }
-      // Get current working directory and join with relative path
-      const cwd = process.cwd();
-      return `${cwd}/${path}`;
-    });
-    console.error(`[sendEmail] Processed attachments: ${JSON.stringify(processedAttachments)}`);
+
+  // For HTML bodies, write to a temp file and read it back in AppleScript.
+  // This avoids compile-time syntax errors from quotes/braces in HTML strings.
+  // For plain text, inline escaping is sufficient.
+  //
+  // Outlook requires a full <html><body> wrapper to treat content as HTML.
+  // Bare HTML (e.g. starting with <style> or <p>) gets sent as text/plain source.
+  let bodyScript: string;
+  let tmpFile: string | null = null;
+  if (isHtml) {
+    const wrappedBody = body.trimStart().startsWith('<html')
+      ? body
+      : `<html><body>${body}</body></html>`;
+    tmpFile = await writeBodyToTempFile(wrappedBody);
+    bodyScript = `set htmlFile to POSIX file "${tmpFile}"
+          set bodyContent to read htmlFile as «class utf8»
+          set content of msg to bodyContent`;
+  } else {
+    const escapedBody = body.replace(/"/g, '\\"').replace(/\n/g, '\\n');
+    bodyScript = `set content of msg to "${escapedBody}"`;
   }
-  
-  // Create attachment script part with better error handling
-  const attachmentScript = processedAttachments.length > 0 
-    ? processedAttachments.map(filePath => {
-      const escapedPath = filePath.replace(/"/g, '\\"');
-      return `
+
+  // Process attachments: resolve relative paths to absolute
+  const processedAttachments: string[] = (attachments ?? []).map(p =>
+    p.startsWith('/') ? p : `${process.cwd()}/${p}`
+  );
+  console.error(`[sendEmail] Processed attachments: ${JSON.stringify(processedAttachments)}`);
+
+  const attachmentScript = processedAttachments.map(filePath => {
+    const escapedPath = filePath.replace(/"/g, '\\"');
+    return `
         try
           set attachmentFile to POSIX file "${escapedPath}"
           make new attachment at msg with properties {file:attachmentFile}
-          log "Successfully attached file: ${escapedPath}"
-        on error errMsg
-          log "Failed to attach file: ${escapedPath} - Error: " & errMsg
-        end try
-      `;
-    }).join('\n')
-    : '';
+        on error attachErrMsg
+          log "Failed to attach: ${escapedPath} - " & attachErrMsg
+        end try`;
+  }).join('\n');
 
-  // Try approach 1: Using specific syntax for creating a message with attachments
+  const extractName = (email: string) =>
+    email.split('@')[0].split('.').map(p => p.charAt(0).toUpperCase() + p.slice(1)).join(' ');
+
+  const toName  = extractName(to);
+  const ccName  = cc  ? extractName(cc)  : '';
+  const bccName = bcc ? extractName(bcc) : '';
+
+  // Primary approach: make new outgoing message, set content, add recipients, send.
+  // NOTE: do NOT include visible:true in the properties record — Outlook rejects it with -1700.
+  // NOTE: use "set content of msg to" for both HTML and plain — Outlook auto-detects HTML.
+  //       "set html content of" is not a recognized AppleScript property and causes -2740.
   try {
-    const script1 = `
+    const script = `
       tell application "Microsoft Outlook"
         try
           set msg to make new outgoing message with properties {subject:"${escapedSubject}"}
-          
-          ${isHtml ? 
-            `set content type of msg to HTML
-             set content of msg to "${escapedBody}"` 
-          : 
-            `set content of msg to "${escapedBody}"`
-          }
-          
+          ${bodyScript}
           tell msg
-            set recipTo to make new to recipient with properties {email address:{name:"${toName}", address:"${to}"}}
-            ${cc ? `set recipCc to make new cc recipient with properties {email address:{name:"${ccName}", address:"${cc}"}}` : ''}
-            ${bcc ? `set recipBcc to make new bcc recipient with properties {email address:{name:"${bccName}", address:"${bcc}"}}` : ''}
-            
+            make new to recipient with properties {email address:{name:"${toName}", address:"${to}"}}
+            ${cc  ? `make new cc recipient  with properties {email address:{name:"${ccName}",  address:"${cc}"}}` : ''}
+            ${bcc ? `make new bcc recipient with properties {email address:{name:"${bccName}", address:"${bcc}"}}` : ''}
             ${attachmentScript}
           end tell
-          
-          -- Delay to allow attachments to be processed
-          delay 1
-          
+          ${processedAttachments.length > 0 ? 'delay 1' : ''}
           send msg
-          return "Email sent successfully with attachments"
+          return "Email sent successfully"
         on error errMsg
           return "Error: " & errMsg
         end try
       end tell
     `;
-    
-    console.error("[sendEmail] Executing AppleScript method 1");
-    const result = await runAppleScript(script1);
-    console.error(`[sendEmail] Result (method 1): ${result}`);
-    
+
+    console.error("[sendEmail] Executing AppleScript");
+    const result = await runAppleScript(script);
+    console.error(`[sendEmail] Result: ${result}`);
+
     if (result.startsWith("Error:")) {
       throw new Error(result);
     }
-    
     return result;
-  } catch (error1) {
-    console.error("[sendEmail] Method 1 failed:", error1);
-    
-    // Try approach 2: Using AppleScript's draft window method
-    try {
-      const script2 = `
-        tell application "Microsoft Outlook"
-          try
-            set newDraft to make new draft window
-            set theMessage to item 1 of mail items of newDraft
-            set subject of theMessage to "${escapedSubject}"
-            
-            ${isHtml ? 
-              `set content type of theMessage to HTML
-               set content of theMessage to "${escapedBody}"` 
-            : 
-              `set content of theMessage to "${escapedBody}"`
-            }
-            
-            set to recipients of theMessage to {"${to}"}
-            ${cc ? `set cc recipients of theMessage to {"${cc}"}` : ''}
-            ${bcc ? `set bcc recipients of theMessage to {"${bcc}"}` : ''}
-            
-            ${processedAttachments.map(filePath => {
-              const escapedPath = filePath.replace(/"/g, '\\"');
-              return `
-                try
-                  set attachmentFile to POSIX file "${escapedPath}"
-                  make new attachment at theMessage with properties {file:attachmentFile}
-                  log "Successfully attached file: ${escapedPath}"
-                on error attachErrMsg
-                  log "Failed to attach file: ${escapedPath} - Error: " & attachErrMsg
-                end try
-              `;
-            }).join('\n')}
-            
-            -- Delay to allow attachments to be processed
-            delay 1
-            
-            send theMessage
-            return "Email sent successfully with method 2"
-          on error errMsg
-            return "Error: " & errMsg
-          end try
-        end tell
-      `;
-      
-      console.error("[sendEmail] Executing AppleScript method 2");
-      const result = await runAppleScript(script2);
-      console.error(`[sendEmail] Result (method 2): ${result}`);
-      
-      if (result.startsWith("Error:")) {
-        throw new Error(result);
-      }
-      
-      return result;
-    } catch (error2) {
-      console.error("[sendEmail] Method 2 failed:", error2);
-      
-      // Try approach 3: Create a draft for the user to manually send
-      try {
-        const script3 = `
-          tell application "Microsoft Outlook"
-            try
-              set newMessage to make new outgoing message with properties {subject:"${escapedSubject}", visible:true}
-              
-              ${isHtml ? 
-                `set content type of newMessage to HTML
-                 set content of newMessage to "${escapedBody}"` 
-              : 
-                `set content of newMessage to "${escapedBody}"`
-              }
-              
-              set to recipients of newMessage to {"${to}"}
-              ${cc ? `set cc recipients of newMessage to {"${cc}"}` : ''}
-              ${bcc ? `set bcc recipients of newMessage to {"${bcc}"}` : ''}
-              
-              ${processedAttachments.map(filePath => {
-                const escapedPath = filePath.replace(/"/g, '\\"');
-                return `
-                  try
-                    set attachmentFile to POSIX file "${escapedPath}"
-                    make new attachment at newMessage with properties {file:attachmentFile}
-                    log "Successfully attached file: ${escapedPath}"
-                  on error attachErrMsg
-                    log "Failed to attach file: ${escapedPath} - Error: " & attachErrMsg
-                  end try
-                `;
-              }).join('\n')}
-              
-              -- Display the message
-              activate
-              return "Email draft created with attachments. Please review and send manually."
-            on error errMsg
-              return "Error: " & errMsg
-            end try
-          end tell
-        `;
-        
-        console.error("[sendEmail] Executing AppleScript method 3");
-        const result = await runAppleScript(script3);
-        console.error(`[sendEmail] Result (method 3): ${result}`);
-        
-        if (result.startsWith("Error:")) {
-          throw new Error(result);
-        }
-        
-        return "A draft has been created in Outlook with the content and attachments. Please review and send it manually.";
-      } catch (error3) {
-        console.error("[sendEmail] All methods failed:", error3);
-        throw new Error(`Could not send or create email. Please check if Outlook is properly configured and that you have granted necessary permissions. Error details: ${error3}`);
-      }
-    }
+  } catch (error) {
+    console.error("[sendEmail] AppleScript failed:", error);
+    throw new Error(`Could not send email. Please check that Outlook is running and properly configured. Error details: ${error}`);
   }
 }
+async function draftEmail(
+  to: string,
+  subject: string,
+  body: string,
+  cc?: string,
+  bcc?: string,
+  isHtml: boolean = false,
+  attachments?: string[]
+): Promise<string> {
+  console.error(`[draftEmail] Creating draft for: ${to}, subject: "${subject}", isHtml: ${isHtml}`);
+  console.error(`[draftEmail] Attachments: ${attachments ? JSON.stringify(attachments) : 'none'}`);
+
+  await checkOutlookAccess();
+
+  const escapedSubject = subject.replace(/"/g, '\\"');
+
+  let bodyScript: string;
+  let tmpFile: string | null = null;
+  if (isHtml) {
+    const wrappedBody = body.trimStart().startsWith('<html')
+      ? body
+      : `<html><body>${body}</body></html>`;
+    tmpFile = await writeBodyToTempFile(wrappedBody);
+    bodyScript = `set htmlFile to POSIX file "${tmpFile}"
+          set bodyContent to read htmlFile as «class utf8»
+          set content of msg to bodyContent`;
+  } else {
+    const escapedBody = body.replace(/"/g, '\\"').replace(/\n/g, '\\n');
+    bodyScript = `set content of msg to "${escapedBody}"`;
+  }
+
+  const processedAttachments: string[] = (attachments ?? []).map(p =>
+    p.startsWith('/') ? p : `${process.cwd()}/${p}`
+  );
+  console.error(`[draftEmail] Processed attachments: ${JSON.stringify(processedAttachments)}`);
+
+  const attachmentScript = processedAttachments.map(filePath => {
+    const escapedPath = filePath.replace(/"/g, '\\"');
+    return `
+        try
+          set attachmentFile to POSIX file "${escapedPath}"
+          make new attachment at msg with properties {file:attachmentFile}
+        on error attachErrMsg
+          log "Failed to attach: ${escapedPath} - " & attachErrMsg
+        end try`;
+  }).join('\n');
+
+  const extractName = (email: string) =>
+    email.split('@')[0].split('.').map(p => p.charAt(0).toUpperCase() + p.slice(1)).join(' ');
+
+  const toName  = extractName(to);
+  const ccName  = cc  ? extractName(cc)  : '';
+  const bccName = bcc ? extractName(bcc) : '';
+
+  try {
+    const script = `
+      tell application "Microsoft Outlook"
+        try
+          set msg to make new outgoing message with properties {subject:"${escapedSubject}"}
+          ${bodyScript}
+          tell msg
+            make new to recipient with properties {email address:{name:"${toName}", address:"${to}"}}
+            ${cc  ? `make new cc recipient  with properties {email address:{name:"${ccName}",  address:"${cc}"}}` : ''}
+            ${bcc ? `make new bcc recipient with properties {email address:{name:"${bccName}", address:"${bcc}"}}` : ''}
+            ${attachmentScript}
+          end tell
+          ${processedAttachments.length > 0 ? 'delay 1' : ''}
+          open msg
+          activate
+          return "Draft email opened in Outlook compose window"
+        on error errMsg
+          return "Error: " & errMsg
+        end try
+      end tell
+    `;
+
+    console.error("[draftEmail] Executing AppleScript");
+    const result = await runAppleScript(script);
+    console.error(`[draftEmail] Result: ${result}`);
+
+    if (result.startsWith("Error:")) {
+      throw new Error(result);
+    }
+    return result;
+  } catch (error) {
+    console.error("[draftEmail] AppleScript failed:", error);
+    throw new Error(`Could not create draft email. Please check that Outlook is running and properly configured. Error details: ${error}`);
+  }
+}
+
 // Function to get mail folders - this works based on your logs
 async function getMailFolders(): Promise<string[]> {
     console.error("[getMailFolders] Getting mail folders");
@@ -1449,9 +1428,64 @@ async function searchContacts(searchTerm: string, limit: number = 10): Promise<a
 // 7. TYPE GUARDS
 // ====================================================
 
+/** Flatten Cursor / client quirks: stringified JSON, nested `arguments` / `input`, snake_case, common aliases. */
+function normalizeOutlookMailArgs(raw: unknown): Record<string, unknown> {
+  let v: unknown = raw;
+  if (typeof v === "string") {
+    try {
+      v = JSON.parse(v);
+    } catch {
+      return {};
+    }
+  }
+  if (!v || typeof v !== "object" || Array.isArray(v)) {
+    return {};
+  }
+  const mergeNested = (base: Record<string, unknown>): Record<string, unknown> => {
+    const o = { ...base };
+    for (const key of ["arguments", "input"] as const) {
+      const inner = o[key];
+      if (inner && typeof inner === "object" && !Array.isArray(inner)) {
+        Object.assign(o, inner as Record<string, unknown>);
+        delete o[key];
+      }
+    }
+    return o;
+  };
+  let o = mergeNested({ ...(v as Record<string, unknown>) });
+  o = mergeNested(o);
+
+  if (o.searchTerm === undefined && o.search_term !== undefined) {
+    o.searchTerm = o.search_term;
+  }
+  if (o.isHtml === undefined && o.is_html !== undefined) {
+    o.isHtml = o.is_html;
+  }
+  if (o.body === undefined && typeof o.content === "string") {
+    o.body = o.content;
+  }
+  if (o.body === undefined && typeof o.message === "string") {
+    o.body = o.message;
+  }
+  if (o.to === undefined && typeof o.recipient === "string") {
+    o.to = o.recipient;
+  }
+  // Coerce common JSON-RPC / client quirks (non-string types)
+  if (o.operation != null && typeof o.operation !== "string") {
+    o.operation = String(o.operation);
+  }
+  for (const key of ["to", "subject", "body", "searchTerm", "folder", "cc", "bcc"] as const) {
+    const v = o[key];
+    if (v != null && typeof v !== "string") {
+      o[key] = String(v);
+    }
+  }
+  return o;
+}
+
 // Type guards for arguments
 function isMailArgs(args: unknown): args is {
-  operation: "unread" | "search" | "send" | "folders" | "read";
+  operation: "unread" | "search" | "send" | "draft" | "folders" | "read";
   folder?: string;
   limit?: number;
   searchTerm?: string;
@@ -1467,7 +1501,7 @@ function isMailArgs(args: unknown): args is {
   
   const { operation } = args as any;
   
-  if (!operation || !["unread", "search", "send", "folders", "read"].includes(operation)) {
+  if (!operation || !["unread", "search", "send", "draft", "folders", "read"].includes(operation)) {
     return false;
   }
   
@@ -1477,6 +1511,7 @@ function isMailArgs(args: unknown): args is {
       if (!(args as any).searchTerm) return false;
       break;
     case "send":
+    case "draft":
       if (!(args as any).to || !(args as any).subject || !(args as any).body) return false;
       break;
   }
@@ -1561,44 +1596,49 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
     switch (name) {
       case "outlook_mail": {
-        if (!isMailArgs(args)) {
+        const mailArgs = normalizeOutlookMailArgs(args);
+        if (!isMailArgs(mailArgs)) {
+          console.error(
+            "[CallToolRequest] outlook_mail args could not be normalized; raw keys:",
+            typeof args === "object" && args !== null ? Object.keys(args as object) : typeof args
+          );
           throw new Error("Invalid arguments for outlook_mail tool");
         }
 
-        const { operation } = args;
+        const { operation } = mailArgs;
         console.error(`[CallToolRequest] Mail operation: ${operation}`);
 
         switch (operation) {
           case "unread": {
-            const emails = await getUnreadEmails(args.folder, args.limit);
+            const emails = await getUnreadEmails(mailArgs.folder, mailArgs.limit);
             return {
               content: [{ 
                 type: "text", 
                 text: emails.length > 0 ? 
-                  `Found ${emails.length} unread email(s)${args.folder ? ` in folder "${args.folder}"` : ''}\n\n` +
+                  `Found ${emails.length} unread email(s)${mailArgs.folder ? ` in folder "${mailArgs.folder}"` : ''}\n\n` +
                   emails.map(email => 
                     `[${email.dateSent}] From: ${email.sender}\nSubject: ${email.subject}\n${email.content.substring(0, 200)}${email.content.length > 200 ? '...' : ''}`
                   ).join("\n\n") :
-                  `No unread emails found${args.folder ? ` in folder "${args.folder}"` : ''}`
+                  `No unread emails found${mailArgs.folder ? ` in folder "${mailArgs.folder}"` : ''}`
               }],
               isError: false
             };
           }
           
           case "search": {
-            if (!args.searchTerm) {
+            if (!mailArgs.searchTerm) {
               throw new Error("Search term is required for search operation");
             }
-            const emails = await searchEmails(args.searchTerm, args.folder, args.limit);
+            const emails = await searchEmails(mailArgs.searchTerm, mailArgs.folder, mailArgs.limit);
             return {
               content: [{ 
                 type: "text", 
                 text: emails.length > 0 ? 
-                  `Found ${emails.length} email(s) for "${args.searchTerm}"${args.folder ? ` in folder "${args.folder}"` : ''}\n\n` +
+                  `Found ${emails.length} email(s) for "${mailArgs.searchTerm}"${mailArgs.folder ? ` in folder "${mailArgs.folder}"` : ''}\n\n` +
                   emails.map(email => 
                     `[${email.dateSent}] From: ${email.sender}\nSubject: ${email.subject}\n${email.content.substring(0, 200)}${email.content.length > 200 ? '...' : ''}`
                   ).join("\n\n") :
-                  `No emails found for "${args.searchTerm}"${args.folder ? ` in folder "${args.folder}"` : ''}`
+                  `No emails found for "${mailArgs.searchTerm}"${mailArgs.folder ? ` in folder "${mailArgs.folder}"` : ''}`
               }],
               isError: false
             };
@@ -1606,26 +1646,26 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           
           // Update the handler in CallToolRequestSchema
           case "send": {
-            if (!args.to || !args.subject || !args.body) {
+            if (!mailArgs.to || !mailArgs.subject || !mailArgs.body) {
               throw new Error("Recipient (to), subject, and body are required for send operation");
             }
             
             // Validate attachments if provided
-            if (args.attachments && !Array.isArray(args.attachments)) {
+            if (mailArgs.attachments && !Array.isArray(mailArgs.attachments)) {
               throw new Error("Attachments must be an array of file paths");
             }
             
             // Log attachment information for debugging
-            console.error(`[CallTool] Send email with attachments: ${args.attachments ? JSON.stringify(args.attachments) : 'none'}`);
+            console.error(`[CallTool] Send email with attachments: ${mailArgs.attachments ? JSON.stringify(mailArgs.attachments) : 'none'}`);
             
             const result = await sendEmail(
-              args.to, 
-              args.subject, 
-              args.body, 
-              args.cc, 
-              args.bcc, 
-              args.isHtml || false,
-              args.attachments
+              mailArgs.to, 
+              mailArgs.subject, 
+              mailArgs.body, 
+              mailArgs.cc, 
+              mailArgs.bcc, 
+              mailArgs.isHtml || false,
+              mailArgs.attachments
             );
             
             return {
@@ -1634,6 +1674,33 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             };
           }
           
+          case "draft": {
+            if (!mailArgs.to || !mailArgs.subject || !mailArgs.body) {
+              throw new Error("Recipient (to), subject, and body are required for draft operation");
+            }
+            
+            if (mailArgs.attachments && !Array.isArray(mailArgs.attachments)) {
+              throw new Error("Attachments must be an array of file paths");
+            }
+            
+            console.error(`[CallTool] Draft email with attachments: ${mailArgs.attachments ? JSON.stringify(mailArgs.attachments) : 'none'}`);
+            
+            const draftResult = await draftEmail(
+              mailArgs.to,
+              mailArgs.subject,
+              mailArgs.body,
+              mailArgs.cc,
+              mailArgs.bcc,
+              mailArgs.isHtml || false,
+              mailArgs.attachments
+            );
+            
+            return {
+              content: [{ type: "text", text: draftResult }],
+              isError: false
+            };
+          }
+
           case "folders": {
             const folders = await getMailFolders();
             return {
@@ -1648,16 +1715,16 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           }
           
           case "read": {
-            const emails = await readEmails(args.folder, args.limit);
+            const emails = await readEmails(mailArgs.folder, mailArgs.limit);
             return {
               content: [{ 
                 type: "text", 
                 text: emails.length > 0 ? 
-                  `Found ${emails.length} email(s)${args.folder ? ` in folder "${args.folder}"` : ''}\n\n` +
+                  `Found ${emails.length} email(s)${mailArgs.folder ? ` in folder "${mailArgs.folder}"` : ''}\n\n` +
                   emails.map(email => 
                     `[${email.dateSent}] From: ${email.sender}\nSubject: ${email.subject}\n${email.content.substring(0, 200)}${email.content.length > 200 ? '...' : ''}`
                   ).join("\n\n") :
-                  `No emails found${args.folder ? ` in folder "${args.folder}"` : ''}`
+                  `No emails found${mailArgs.folder ? ` in folder "${mailArgs.folder}"` : ''}`
               }],
               isError: false
             };
